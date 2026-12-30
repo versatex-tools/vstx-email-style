@@ -1478,18 +1478,56 @@ function writeDraftNote(name, value) {
 
 // ---- Embedded pictures ----
 
-// A picture from an Outlook template, or in a forward, reaches getAsync under a temporary address (blob:, or a data:
-// placeholder until it has loaded), with its real one (cid:) in originalsrc. Outlook doesn't list it as an attachment and drops it when the
-// body is set, whichever address is written back (seen in Outlook on the web, 2026-12-30), so such an email can't be
-// restyled. Pictures in replies already have cid: in src and survive.
+// A picture in a forward, or from an Outlook template, reaches getAsync under a temporary address (blob:, or a data:
+// placeholder until it has loaded), with its real one (cid:) in originalsrc. Outlook drops it when that body is set.
+// A forward's pictures are attachments of the draft, so they survive once their real address is back in src. A
+// template's aren't, and are lost whichever address is written, so such an email can't be restyled. Pictures in replies
+// already have cid: in src. (Seen in Outlook on the web, 2026-12-30.)
 var IMG_TAG = /<img\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi;
+var IMG_SRC = /\ssrc=(?:"[^"]*"|'[^']*'|[^\s>]+)/i;
 var TEMPORARY_ADDRESS = /\ssrc=["']?blob:/i;
-var REAL_ADDRESS_ASIDE = /\soriginalsrc=["']?cid:/i;
+var REAL_ADDRESS_ASIDE = /\soriginalsrc=["']?cid:([^"'\s>]+)/i;
 var REAL_ADDRESS = /\ssrc=["']?cid:/i;
 
+function hasTemporaryAddress(imgTag) {
+  return TEMPORARY_ADDRESS.test(imgTag) || (REAL_ADDRESS_ASIDE.test(imgTag) && !REAL_ADDRESS.test(imgTag));
+}
+
 function wouldLosePicture(html) {
-  return (html.match(IMG_TAG) || []).some(function (tag) {
-    return TEMPORARY_ADDRESS.test(tag) || (REAL_ADDRESS_ASIDE.test(tag) && !REAL_ADDRESS.test(tag));
+  return (html.match(IMG_TAG) || []).some(hasTemporaryAddress);
+}
+
+// Resolves to the content ids of the draft's attachments; to none when Outlook can't say, which leaves the email alone.
+function attachedContentIds() {
+  if (!Office.context.requirements.isSetSupported("Mailbox", "1.8")) return Promise.resolve([]);
+  return callAsync(function (done) {
+    Office.context.mailbox.item.getAttachmentsAsync(done);
+  }).then(
+    function (attachments) {
+      return attachments
+        .map(function (attachment) {
+          return attachment.contentId;
+        })
+        .filter(Boolean);
+    },
+    function () {
+      return [];
+    }
+  );
+}
+
+// Resolves to html with every attached picture back at its real address, or to null when a picture would still be lost.
+function withLastingPictures(html) {
+  if (!wouldLosePicture(html)) return Promise.resolve(html);
+  return attachedContentIds().then(function (contentIds) {
+    var lasting = html.replace(IMG_TAG, function (tag) {
+      var real = hasTemporaryAddress(tag) && REAL_ADDRESS_ASIDE.exec(tag);
+      if (!real || contentIds.indexOf(real[1]) === -1) return tag;
+      return tag.replace(IMG_SRC, function () {
+        return ' src="cid:' + real[1] + '"';
+      });
+    });
+    return wouldLosePicture(lasting) ? null : lasting;
   });
 }
 
@@ -1508,16 +1546,18 @@ function restyleCurrentItem() {
         var result = styleEmail(html, { styledBefore: Boolean(styledNote) });
         if (result.keepsOwnDesign) return "own-design";
         if (result.html === html) return "unchanged";
-        if (wouldLosePicture(html)) return "picture-at-risk";
-        return callAsync(function (done) {
-          body.setAsync(result.html, { coercionType: Office.CoercionType.Html }, done);
-        })
-          .then(function () {
-            return writeDraftNote(STYLED_NOTE, "1");
+        return withLastingPictures(result.html).then(function (lasting) {
+          if (lasting === null) return "picture-at-risk";
+          return callAsync(function (done) {
+            body.setAsync(lasting, { coercionType: Office.CoercionType.Html }, done);
           })
-          .then(function () {
-            return result.framed ? "styled" : "refreshed";
-          });
+            .then(function () {
+              return writeDraftNote(STYLED_NOTE, "1");
+            })
+            .then(function () {
+              return result.framed ? "styled" : "refreshed";
+            });
+        });
       });
     });
   });
