@@ -1387,12 +1387,17 @@ function textStart(ownPart) {
   return bodyTag ? bodyTag.index + bodyTag[0].length : 0;
 }
 
+// A designed template can ask to keep its own look: an element with this id anywhere in the sender's own part, so
+// text typed above the design doesn't matter.
+var KEEPS_OWN_DESIGN = /<[a-z][^>]*\sid=["']?(?:x_)*vstx-plain["'\s>]/i;
+
 // Returns the restyled email and whether this send added the frame (false when it only re-tidied the text).
 // draft.styledBefore: Outlook's note on this draft says the add-in styled it on an earlier pass.
 function styleEmail(html, draft) {
   var quoteStart = findQuoteStart(html);
   var ownPart = html.slice(0, quoteStart);
   var quoted = html.slice(quoteStart);
+  if (KEEPS_OWN_DESIGN.test(ownPart)) return { html: html, framed: false, keepsOwnDesign: true };
   var signatureAt = signatureStart(ownPart);
   if (signatureAt === -1 && draft && draft.styledBefore) {
     var tidied = withAdditionsStyled(ownPart);
@@ -1471,7 +1476,25 @@ function writeDraftNote(name, value) {
   });
 }
 
-// Resolves to "styled" (frame added), "refreshed" (text re-tidied), "unchanged" or "plain-text".
+// ---- Embedded pictures ----
+
+// A picture from an Outlook template reaches getAsync under a temporary address (blob:, or a data: placeholder until it
+// has loaded), with its real one (cid:) in originalsrc. Outlook doesn't list it as an attachment and drops it when the
+// body is set, whichever address is written back (seen in Outlook on the web, 2026-12-30), so such an email can't be
+// restyled. Pictures in replies already have cid: in src and survive.
+var IMG_TAG = /<img\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi;
+var TEMPORARY_ADDRESS = /\ssrc=["']?blob:/i;
+var REAL_ADDRESS_ASIDE = /\soriginalsrc=["']?cid:/i;
+var REAL_ADDRESS = /\ssrc=["']?cid:/i;
+
+function wouldLosePicture(html) {
+  return (html.match(IMG_TAG) || []).some(function (tag) {
+    return TEMPORARY_ADDRESS.test(tag) || (REAL_ADDRESS_ASIDE.test(tag) && !REAL_ADDRESS.test(tag));
+  });
+}
+
+// Resolves to "styled" (frame added), "refreshed" (text re-tidied), "unchanged", "plain-text", "own-design" (marked
+// vstx-plain) or "picture-at-risk" (left alone because writing the body back would lose a picture).
 function restyleCurrentItem() {
   var body = Office.context.mailbox.item.body;
   return callAsync(function (done) {
@@ -1483,7 +1506,9 @@ function restyleCurrentItem() {
         body.getAsync(Office.CoercionType.Html, done);
       }).then(function (html) {
         var result = styleEmail(html, { styledBefore: Boolean(styledNote) });
+        if (result.keepsOwnDesign) return "own-design";
         if (result.html === html) return "unchanged";
+        if (wouldLosePicture(html)) return "picture-at-risk";
         return callAsync(function (done) {
           body.setAsync(result.html, { coercionType: Office.CoercionType.Html }, done);
         })
@@ -1565,6 +1590,11 @@ function ownSubjectTags(subject, openingSubject) {
   };
 }
 
+var REVIEW_MESSAGES = {
+  styled: "Versatex style applied. Check how the email looks, then select Send again.",
+  "picture-at-risk": "The Versatex style would remove a picture, so this email was left as it is. Select Send again to send it.",
+};
+
 // The [review] and [plain] subject tags steer the add-in and are removed before the email goes out.
 // The attachment check runs after styling, so "Send anyway" still sends the styled email.
 function onMessageSendHandler(event) {
@@ -1618,14 +1648,14 @@ function onMessageSendHandler(event) {
         });
         return;
       }
-      var wantsReview = outcome.status === "styled" && REVIEW_TAG.test(tags.typed);
-      if (!wantsReview) {
+      var reviewMessage = REVIEW_TAG.test(tags.typed) && REVIEW_MESSAGES[outcome.status];
+      if (!reviewMessage) {
         complete({ allowEvent: true });
         return;
       }
       complete({
         allowEvent: false,
-        errorMessage: "Versatex style applied. Check how the email looks, then select Send again.",
+        errorMessage: reviewMessage,
       });
     })
     .catch(function (error) {
@@ -1730,6 +1760,8 @@ var PREVIEW_MESSAGES = {
   refreshed: "Versatex style refreshed for your latest edits.",
   unchanged: "This email already has the Versatex style.",
   "plain-text": "This is a plain-text email, so the Versatex style isn't applied.",
+  "own-design": "This email is set to keep its own design, so the Versatex style isn't applied.",
+  "picture-at-risk": "The Versatex style would remove a picture from this email, so it was left as it is.",
 };
 
 function previewStyle(event) {
