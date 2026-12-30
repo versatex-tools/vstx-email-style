@@ -1484,7 +1484,8 @@ function writeDraftNote(name, value) {
 // template's aren't, and are lost whichever address is written, so such an email can't be restyled. Pictures in replies
 // already have cid: in src. (Seen in Outlook on the web, 2026-12-30.)
 var IMG_TAG = /<img\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi;
-var IMG_ATTRIBUTE = />|([^\s\/>][^\s\/>=]*)(?:\s*=\s*("[^"]*"|'[^']*'|[^\s>"'][^\s>]*))?/g;
+// Only these five characters separate attributes in HTML; \s also matches others, such as a non-breaking space.
+var IMG_ATTRIBUTE = />|([^ \t\n\f\r\/>][^ \t\n\f\r\/>=]*)(?:[ \t\n\f\r]*=[ \t\n\f\r]*("[^"]*"|'[^']*'|[^ \t\n\f\r>"'][^ \t\n\f\r>]*))?/g;
 
 // Reads the tag one attribute at a time, because a sender can put "src=" inside another attribute, such as alt.
 // As in a browser, the first of two attributes with the same name counts.
@@ -1513,6 +1514,32 @@ function wouldLosePicture(html) {
   return (html.match(IMG_TAG) || []).some(hasTemporaryAddress);
 }
 
+var HTML_TOKEN = /[^<]+|<!--(?!-?>)[\s\S]*?-->|<(?:!(?!--|\[CDATA)|\?)[^<>]*>|<(\/?)([a-z][^ \t\n\f\r\/<>"'=]*)(?:[ \t\n\f\r\/]+[^ \t\n\f\r\/<>"'=]+(?:[ \t\n\f\r]*=[ \t\n\f\r]*(?:"[^"]*"|'[^']*'|[^ \t\n\f\r"'<>=`]+(?=[ \t\n\f\r>])))?)*[ \t\n\f\r\/]*>|[\s\S]/gi;
+var TEXT_ONLY_ELEMENT = /^(?:style|script|title|textarea|xmp|iframe|noembed|noframes|noscript|plaintext)$/i;
+
+// Returns html with each picture tag passed through rewrite, or null when a browser might read the html differently.
+// Reading it whole, from the start, is what tells a picture from text that looks like one: a sender controls both.
+function rewritePictureTags(html, rewrite) {
+  var output = [];
+  var textOnly = "";
+  var token;
+  HTML_TOKEN.lastIndex = 0;
+  while ((token = HTML_TOKEN.exec(html))) {
+    var text = token[0];
+    var name = (token[2] || "").toLowerCase();
+    var isComment = text.slice(0, 4) === "<!--";
+    if (text === "<" || (isComment && text.indexOf("--!>") !== -1)) return null;
+    if (textOnly && text.charAt(0) === "<") {
+      if (isComment ? text.indexOf("<", 1) !== -1 : !token[1] || name !== textOnly) return null;
+      if (!isComment) textOnly = "";
+    } else if (!token[1] && TEXT_ONLY_ELEMENT.test(name)) {
+      textOnly = name;
+    }
+    output.push(name === "img" && !token[1] ? rewrite(text) : text);
+  }
+  return textOnly ? null : output.join("");
+}
+
 // Resolves to the content ids of the draft's attachments; to none when Outlook can't say, which leaves the email alone.
 function attachedContentIds() {
   if (!Office.context.requirements.isSetSupported("Mailbox", "1.8")) return Promise.resolve([]);
@@ -1536,16 +1563,14 @@ function attachedContentIds() {
 function withLastingPictures(html) {
   if (!wouldLosePicture(html)) return Promise.resolve(html);
   return attachedContentIds().then(function (contentIds) {
-    var lasting = html.replace(IMG_TAG, function (tag) {
+    var lasting = rewritePictureTags(html, function (tag) {
       if (!hasTemporaryAddress(tag)) return tag;
       var addresses = pictureAddresses(tag);
       var src = addresses.src;
       if (!src || src.start === src.end || contentIds.indexOf(addresses.contentId) === -1) return tag;
-      // The quotes stay as written: the tag may be text inside another element's attribute, which a new quote would end.
-      var quoteMark = /^["']/.test(tag.charAt(src.start)) ? tag.charAt(src.start) : "";
-      return tag.slice(0, src.start) + quoteMark + "cid:" + addresses.contentId + quoteMark + tag.slice(src.end);
+      return tag.slice(0, src.start) + '"cid:' + addresses.contentId + '"' + tag.slice(src.end);
     });
-    return wouldLosePicture(lasting) ? null : lasting;
+    return lasting === null || wouldLosePicture(lasting) ? null : lasting;
   });
 }
 
