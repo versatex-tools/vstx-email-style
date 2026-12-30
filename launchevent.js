@@ -1478,8 +1478,8 @@ function writeDraftNote(name, value) {
 
 // ---- Embedded pictures ----
 
-// A picture from an Outlook template reaches getAsync under a temporary address (blob:, or a data: placeholder until it
-// has loaded), with its real one (cid:) in originalsrc. Outlook doesn't list it as an attachment and drops it when the
+// A picture from an Outlook template, or in a forward, reaches getAsync under a temporary address (blob:, or a data:
+// placeholder until it has loaded), with its real one (cid:) in originalsrc. Outlook doesn't list it as an attachment and drops it when the
 // body is set, whichever address is written back (seen in Outlook on the web, 2026-12-30), so such an email can't be
 // restyled. Pictures in replies already have cid: in src and survive.
 var IMG_TAG = /<img\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi;
