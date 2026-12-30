@@ -1484,13 +1484,29 @@ function writeDraftNote(name, value) {
 // template's aren't, and are lost whichever address is written, so such an email can't be restyled. Pictures in replies
 // already have cid: in src. (Seen in Outlook on the web, 2026-12-30.)
 var IMG_TAG = /<img\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi;
-var IMG_SRC = /\ssrc=(?:"[^"]*"|'[^']*'|[^\s>]+)/i;
-var TEMPORARY_ADDRESS = /\ssrc=["']?blob:/i;
-var REAL_ADDRESS_ASIDE = /\soriginalsrc=["']?cid:([^"'\s>]+)/i;
-var REAL_ADDRESS = /\ssrc=["']?cid:/i;
+var IMG_ATTRIBUTE = />|([^\s\/>][^\s\/>=]*)(?:\s*=\s*("[^"]*"|'[^']*'|[^\s>"'][^\s>]*))?/g;
+
+// Reads the tag one attribute at a time, because a sender can put "src=" inside another attribute, such as alt.
+// As in a browser, the first of two attributes with the same name counts.
+function pictureAddresses(imgTag) {
+  var found = {};
+  var match;
+  IMG_ATTRIBUTE.lastIndex = "<img".length;
+  while ((match = IMG_ATTRIBUTE.exec(imgTag)) && match[0] !== ">") {
+    var name = match[1].toLowerCase();
+    if ((name !== "src" && name !== "originalsrc") || found[name]) continue;
+    var written = match[2] || "";
+    var end = match.index + match[0].length;
+    found[name] = { value: written.replace(/^(["'])([\s\S]*)\1$/, "$2").trim(), start: end - written.length, end: end };
+  }
+  var cid = /^cid:([^"'\s>]+)$/i.exec(found.originalsrc ? found.originalsrc.value : "");
+  return { src: found.src, contentId: cid && cid[1] };
+}
 
 function hasTemporaryAddress(imgTag) {
-  return TEMPORARY_ADDRESS.test(imgTag) || (REAL_ADDRESS_ASIDE.test(imgTag) && !REAL_ADDRESS.test(imgTag));
+  var addresses = pictureAddresses(imgTag);
+  var src = addresses.src ? addresses.src.value : "";
+  return /^blob:/i.test(src) || (Boolean(addresses.contentId) && !/^cid:/i.test(src));
 }
 
 function wouldLosePicture(html) {
@@ -1521,11 +1537,13 @@ function withLastingPictures(html) {
   if (!wouldLosePicture(html)) return Promise.resolve(html);
   return attachedContentIds().then(function (contentIds) {
     var lasting = html.replace(IMG_TAG, function (tag) {
-      var real = hasTemporaryAddress(tag) && REAL_ADDRESS_ASIDE.exec(tag);
-      if (!real || contentIds.indexOf(real[1]) === -1) return tag;
-      return tag.replace(IMG_SRC, function () {
-        return ' src="cid:' + real[1] + '"';
-      });
+      if (!hasTemporaryAddress(tag)) return tag;
+      var addresses = pictureAddresses(tag);
+      var src = addresses.src;
+      if (!src || src.start === src.end || contentIds.indexOf(addresses.contentId) === -1) return tag;
+      // The quotes stay as written: the tag may be text inside another element's attribute, which a new quote would end.
+      var quoteMark = /^["']/.test(tag.charAt(src.start)) ? tag.charAt(src.start) : "";
+      return tag.slice(0, src.start) + quoteMark + "cid:" + addresses.contentId + quoteMark + tag.slice(src.end);
     });
     return wouldLosePicture(lasting) ? null : lasting;
   });
